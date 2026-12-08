@@ -1,4 +1,5 @@
 import sys,requests,time,os,shutil,getpass,subprocess,json,re,socket,ipaddress,ssl
+import hashlib
 from collections import defaultdict
 from urllib.parse import urlsplit
 from pathlib import Path
@@ -921,7 +922,10 @@ def runHttpxFingerprint(codename, scope):
     file.
     """
     if not scope:
-        return
+        return True
+
+    parse_errors = 0
+    storage_errors = 0
 
     cmd = [
         "httpx",
@@ -960,10 +964,14 @@ def runHttpxFingerprint(codename, scope):
 
                 try:
                     observation = json.loads(line)
-                except json.JSONDecodeError:
+                    if not isinstance(observation, dict):
+                        raise ValueError('expected a JSON object')
+                except (ValueError, TypeError):
+                    parse_errors += 1
                     continue
 
-                db.store_http_observation(codename, observation)
+                if db.store_http_observation(codename, observation) is None:
+                    storage_errors += 1
 
                 scan_target = (
                     observation.get("url")
@@ -972,7 +980,7 @@ def runHttpxFingerprint(codename, scope):
                 )
 
                 for technology in observation.get("tech", []) or []:
-                    db.store_technology(
+                    technology_id = db.store_technology(
                         codename=codename,
                         asset=scan_target,
                         technology=str(technology),
@@ -980,6 +988,8 @@ def runHttpxFingerprint(codename, scope):
                         detector=str(technology),
                         tags=[],
                     )
+                    if technology_id is None:
+                        storage_errors += 1
 
                 print(
                     f"[{codename}][httpx] "
@@ -1005,6 +1015,10 @@ def runHttpxFingerprint(codename, scope):
                         flush=True
                     )
 
+        if parse_errors or storage_errors:
+            print(f'[{codename}][httpx] parse_errors={parse_errors} storage_errors={storage_errors}', flush=True)
+        return returncode == 0 and not parse_errors and not storage_errors
+
     except FileNotFoundError:
         print(
             f"[{codename}][httpx] httpx executable not found in PATH.",
@@ -1016,6 +1030,8 @@ def runHttpxFingerprint(codename, scope):
             f"[{codename}][httpx][debug] Error running httpx: {e}",
             flush=True
         )
+
+    return False
 
 
 def parseNucleiTechnologyFinding(finding, available_tags):
@@ -1091,7 +1107,7 @@ def fingerprint(codename,target,path):
         pass
 
 
-def doFingerprint(context, target_filter=None, batch_size=None):
+def doFingerprint(context, target_filter=None, batch_size=None, new_only=False):
     """
     Full collection/indexing pass.
 
@@ -1117,12 +1133,23 @@ def doFingerprint(context, target_filter=None, batch_size=None):
     if target_filter and not selected:
         print(f'[fingerprint] No matching eligible target: {target_filter}', flush=True)
         return
+    if new_only:
+        pending = []
+        for target in selected:
+            if db.has_completed_fingerprint(target['codename']):
+                print(f"[{target['codename']}][fingerprint] skipping - previously completed", flush=True)
+            else:
+                pending.append(target)
+        selected = pending
     total = len(selected)
     print(f'[fingerprint] Processing {total} target(s)', flush=True)
 
     for position, target in enumerate(selected, start=1):
         codename = target['codename']
         target_started_at = time.perf_counter()
+        run_id = db.start_fingerprint(codename)
+        scan_success = False
+        scan_error = 'Fingerprint did not complete'
         try:
 
             if not checkLoginStatus():
@@ -1181,7 +1208,7 @@ def doFingerprint(context, target_filter=None, batch_size=None):
                 fingerprint(codename, asset, "")
 
             # Structured HTTP metadata + httpx technology fingerprints.
-            runHttpxFingerprint(codename, scope)
+            httpx_success = runHttpxFingerprint(codename, scope)
 
             # All informational Nuclei technology fingerprints, no follow-on templates.
             print(
@@ -1197,13 +1224,23 @@ def doFingerprint(context, target_filter=None, batch_size=None):
                 )
 
             tech_results = runTechDetect(scope, on_finding=on_tech_finding, batch_size=batch_size)
+            scan_success = httpx_success and tech_results is not None
+            scan_error = None if scan_success else ('httpx failed' if not httpx_success else 'Nuclei tech detection failed')
             if tech_results is None:
                 print(f'[{codename}][fingerprint][WARNING] Nuclei tech detection '
                       'failed for one or more assets; see diagnostics above', flush=True)
             else:
                 print(f'[{codename}][fingerprint][summary] '
                       f'Nuclei technology matches={len(tech_results)}', flush=True)
+        except KeyboardInterrupt:
+            scan_error = 'Interrupted'
+            raise
+        except Exception as exc:
+            scan_error = f'{type(exc).__name__}: {exc}'
+            print(f'[{codename}][fingerprint] {scan_error}', flush=True)
         finally:
+            db.finish_fingerprint(run_id, scan_success, scan_error)
+            print(f"[{codename}][fingerprint] {'completed' if scan_success else 'failed'}", flush=True)
             print(f"[{position}/{total}][{codename}] Scan elapsed: {time.perf_counter() - target_started_at:.2f} seconds", flush=True)
 
 
@@ -1250,6 +1287,7 @@ def doShellCommand(context,command):
 
 def _streamNucleiFindings(cmd, scope, codename, vhost=None):
     """Run Nuclei once and persist its JSONL findings without losing hostname context."""
+    parse_errors = 0
     try:
         proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE if scope is not None else subprocess.DEVNULL,
@@ -1266,8 +1304,10 @@ def _streamNucleiFindings(cmd, scope, codename, vhost=None):
             try:
                 finding = json.loads(line)
             except (ValueError, TypeError):
+                parse_errors += 1
                 continue
             if not isinstance(finding, dict):
+                parse_errors += 1
                 continue
             if vhost is None:
                 new = db.store_bot_finding(codename, finding)
@@ -1287,7 +1327,9 @@ def _streamNucleiFindings(cmd, scope, codename, vhost=None):
                   f"{('vhost='+vhost[1]) if vhost else 'original-scope'}", flush=True)
             if stderr:
                 print(f"[{codename}][nuclei][debug] " + " | ".join(stderr.splitlines()[-4:])[:600], flush=True)
-        return code == 0
+        if parse_errors:
+            print(f'[{codename}][nuclei] JSONL parse errors={parse_errors}', flush=True)
+        return code == 0 and not parse_errors
     except FileNotFoundError:
         print("nuclei executable not found in PATH", flush=True)
         return False
@@ -1347,7 +1389,7 @@ def validateSavedVhosts(codename, scoped_ips):
           f"unverified_retry_later={stats['retry_later']}", flush=True)
 
 
-def runNucleiTemplate(context, template_path, category_filter="all", nuclei_kind="auto", target_filter=None, skip_existing_discovery=False):
+def runNucleiTemplate(context, template_path, category_filter="all", nuclei_kind="auto", target_filter=None, skip_existing_discovery=False, new_only=False):
     """Scan current scope and, for Host targets, eligible IP-pinned vhosts.
 
     --skip-discovery suppresses PTR/TLS/Chaos and candidate probing, instead
@@ -1360,12 +1402,14 @@ def runNucleiTemplate(context, template_path, category_filter="all", nuclei_kind
     if not os.path.isfile(template_path):
         print(f"Template not found: {template_path}", flush=True)
         return
+    try:
+        template_bytes = Path(template_path).read_bytes()
+        template_hash = hashlib.sha256(template_bytes).hexdigest()
+        yaml_text = template_bytes.decode('utf-8-sig') if nuclei_kind == 'auto' else ''
+    except (OSError, UnicodeError) as exc:
+        print(f"Unable to read Nuclei file: {exc}", flush=True)
+        return
     if nuclei_kind == "auto":
-        try:
-            yaml_text = Path(template_path).read_text(encoding="utf-8-sig")
-        except (OSError, UnicodeError) as exc:
-            print(f"Unable to read Nuclei file: {exc}", flush=True)
-            return
         nuclei_kind = "workflow" if re.search(r"(?m)^workflows\s*:", yaml_text) else "template"
     nuclei_flag = "-w" if nuclei_kind == "workflow" else "-t"
     if category_filter not in {"all", "host", "web"}:
@@ -1383,7 +1427,15 @@ def runNucleiTemplate(context, template_path, category_filter="all", nuclei_kind
     if target_filter and not selected:
         print(f"[nuclei] No matching target: {target_filter} (category={category_filter})", flush=True)
         return
-    print(f"[nuclei] {nuclei_kind}; category={category_filter}; targets={len(selected)}", flush=True)
+    if new_only:
+        pending = []
+        for target in selected:
+            if db.has_completed_nuclei_template(target['codename'], template_hash):
+                print(f"[{target['codename']}][nuclei] skipping - template revision previously completed", flush=True)
+            else:
+                pending.append(target)
+        selected = pending
+    print(f"[nuclei] {nuclei_kind}; category={category_filter}; targets={len(selected)}; sha256={template_hash}", flush=True)
     base_cmd = ['nuclei', nuclei_flag, template_path,
                 *nucleiScanArgs(), '-iserver', nuclei_iserver, '-silent', '-nc', '-jsonl', '-dr']
     for position, target in enumerate(selected, start=1):
@@ -1392,6 +1444,13 @@ def runNucleiTemplate(context, template_path, category_filter="all", nuclei_kind
             return
         codename = target['codename']
         target_started_at = time.perf_counter()
+        # Refuse to record completion against an outdated hash if the file changes.
+        if hashlib.sha256(Path(template_path).read_bytes()).hexdigest() != template_hash:
+            print('[nuclei] Input file changed during run; restart with the new revision.', flush=True)
+            return
+        run_id = db.start_nuclei_template(codename, template_hash, str(Path(template_path).resolve()))
+        scan_success = False
+        scan_error = 'Nuclei scan did not complete'
         try:
             print(f"[{position}/{len(selected)}][{codename}] Connecting to Synack target...", flush=True)
             try:
@@ -1437,9 +1496,11 @@ def runNucleiTemplate(context, template_path, category_filter="all", nuclei_kind
                       f"connection_errors={stats['connection_errors']} "
                       f"eligible_for_nuclei={len(VHOST_CURRENT_ELIGIBLE.get(codename, set()))} "
                       f"capped={stats['capped']}", flush=True)
-            _streamNucleiFindings(base_cmd, scope, codename)
+            original_scope_success = _streamNucleiFindings(base_cmd, scope, codename)
             category = ((target.get('category') or {}).get('name') or '').strip().lower()
             if category != 'host':
+                scan_success = original_scope_success
+                scan_error = None if scan_success else 'Original scope Nuclei scan failed'
                 continue
             authorized_ips = set()
             for asset in scope:
@@ -1479,14 +1540,35 @@ def runNucleiTemplate(context, template_path, category_filter="all", nuclei_kind
                       "current scoped IPs. Original scoped assets were scanned.", flush=True)
             for ip, hostname in sorted(accepted_pairs):
                 print(f"[{codename}][nuclei][vhost][accepted] {ip}:443 SNI/Host={hostname}", flush=True)
+            vhosts_success = True
             for ip, hostname in sorted(accepted_pairs):
                 print(f"[{codename}][nuclei][vhost] scanning {hostname} @ {ip}:443", flush=True)
                 vhost_cmd = base_cmd + [
                     '-u', f'https://{ip}', '-sni', hostname, '-H', f'Host: {hostname}', '-nh'
                 ]
-                _streamNucleiFindings(vhost_cmd, None, codename, vhost=(ip, hostname))
+                if not _streamNucleiFindings(vhost_cmd, None, codename, vhost=(ip, hostname)):
+                    vhosts_success = False
+            scan_success = original_scope_success and vhosts_success
+            scan_error = None if scan_success else 'Original scope or vhost Nuclei scan failed'
 
+        except KeyboardInterrupt:
+            scan_error = 'Interrupted'
+            raise
+        except Exception as exc:
+            scan_error = f'{type(exc).__name__}: {exc}'
+            print(f'[{codename}][nuclei] {scan_error}', flush=True)
         finally:
+            # A mid-scan edit must not count as a completed revision.
+            if scan_success:
+                try:
+                    if hashlib.sha256(Path(template_path).read_bytes()).hexdigest() != template_hash:
+                        scan_success = False
+                        scan_error = 'Input file changed during scan'
+                except OSError as exc:
+                    scan_success = False
+                    scan_error = f'Input file unavailable after scan: {exc}'
+            db.finish_nuclei_template(run_id, scan_success, scan_error)
+            print(f"[{codename}][nuclei] {'completed' if scan_success else 'failed'}", flush=True)
             print(f"[{position}/{len(selected)}][{codename}] Scan elapsed: {time.perf_counter() - target_started_at:.2f} seconds", flush=True)
 
 # Run every informational technology template under this directory.
@@ -2227,15 +2309,29 @@ def runBotTarget(context, codename):
     if not scope:
         raise RuntimeError("No target scope available")
 
-    print(f"[{codename}][bot] Fingerprinting {len(scope)} assets", flush=True)
-    for asset in scope:
-        fingerprint(codename, asset, "")
-    runHttpxFingerprint(codename, scope)
-    available_tags = getAvailableNucleiTags()
-    def on_finding(finding):
-        storeTechDetectionForFingerprint(codename, finding, available_tags)
-    if runTechDetect(scope, on_finding=on_finding) is None:
-        raise RuntimeError("Nuclei tech-detect failed")
+    fingerprint_run_id = db.start_fingerprint(codename)
+    fingerprint_success = False
+    fingerprint_error = 'Bot fingerprint did not complete'
+    try:
+        print(f"[{codename}][bot] Fingerprinting {len(scope)} assets", flush=True)
+        for asset in scope:
+            fingerprint(codename, asset, "")
+        httpx_success = runHttpxFingerprint(codename, scope)
+        available_tags = getAvailableNucleiTags()
+        def on_finding(finding):
+            storeTechDetectionForFingerprint(codename, finding, available_tags)
+        if runTechDetect(scope, on_finding=on_finding) is None:
+            raise RuntimeError("Nuclei tech-detect failed")
+        fingerprint_success = httpx_success
+        fingerprint_error = None if fingerprint_success else 'httpx failed'
+    except KeyboardInterrupt:
+        fingerprint_error = 'Interrupted'
+        raise
+    except Exception as exc:
+        fingerprint_error = f'{type(exc).__name__}: {exc}'
+        raise
+    finally:
+        db.finish_fingerprint(fingerprint_run_id, fingerprint_success, fingerprint_error)
     if not runBotNuclei(codename, scope):
         raise RuntimeError("Severity-filtered Nuclei scan failed")
 
@@ -2444,11 +2540,13 @@ elif module == "fingerprint":
                         help="Fingerprint only the specified Synack target")
     parser.add_argument("--batch-size", type=int, metavar="N",
                         help="Optional number of assets per Nuclei process (default: all assets together)")
+    parser.add_argument("--new", action="store_true",
+                        help="Skip targets with a completed fingerprint (including the initial baseline)")
     parser.add_argument("--bearer", help="Synack bearer token (existing option)")
     args = parser.parse_args(sys.argv[2:])
     if args.batch_size is not None and args.batch_size < 1:
         parser.error("--batch-size must be a positive integer")
-    doFingerprint(context, target_filter=args.target, batch_size=args.batch_size)
+    doFingerprint(context, target_filter=args.target, batch_size=args.batch_size, new_only=args.new)
 
 elif module == "exec":
     if len(sys.argv) < 4:
@@ -2474,11 +2572,13 @@ elif module == "nuclei":
                         help="Scan only the specified Synack target codename")
     parser.add_argument("--skip-discovery", action="store_true",
                         help="Skip PTR/TLS/Chaos discovery and scan saved DB vhosts on current scoped IPs")
+    parser.add_argument("--new", action="store_true",
+                        help="Skip targets with a completed run for this exact input file SHA-256")
     parser.add_argument("--bearer", help="Synack bearer token (existing option)")
     args = parser.parse_args(sys.argv[2:])
     runNucleiTemplate(context, args.template_path, category_filter=args.category,
                       nuclei_kind=args.nuclei_kind, target_filter=args.target,
-                      skip_existing_discovery=args.skip_discovery)
+                      skip_existing_discovery=args.skip_discovery, new_only=args.new)
 
 elif module == "smartscan":
     target_filter = None

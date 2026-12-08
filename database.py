@@ -80,6 +80,37 @@ class ReconDB:
             CREATE INDEX IF NOT EXISTS idx_smartscan_runs_target_status
                 ON smartscan_runs(target_id, status);
 
+            CREATE TABLE IF NOT EXISTS scan_schema_migrations (
+                name TEXT PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS fingerprint_runs (
+                id INTEGER PRIMARY KEY,
+                target_id INTEGER NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                status TEXT NOT NULL CHECK(status IN ('running', 'completed', 'failed')),
+                error TEXT,
+                FOREIGN KEY(target_id) REFERENCES targets(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_fingerprint_runs_target_status
+                ON fingerprint_runs(target_id, status);
+
+            CREATE TABLE IF NOT EXISTS nuclei_template_runs (
+                id INTEGER PRIMARY KEY,
+                target_id INTEGER NOT NULL,
+                template_hash TEXT NOT NULL,
+                template_path TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                status TEXT NOT NULL CHECK(status IN ('running', 'completed', 'failed')),
+                error TEXT,
+                FOREIGN KEY(target_id) REFERENCES targets(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_nuclei_template_runs_target_hash_status
+                ON nuclei_template_runs(target_id, template_hash, status);
+
             CREATE TABLE IF NOT EXISTS assets (
                 id INTEGER PRIMARY KEY,
                 target_id INTEGER NOT NULL,
@@ -283,6 +314,70 @@ class ReconDB:
               )
         """, (utcnow(),))
         self.conn.commit()
+
+        # One-time baseline, before main.py refreshes or registers targets.
+        # The marker and baseline must commit together, even on an empty DB.
+        # Never infer template completion from findings or other scan history.
+        with self.conn:
+            now = utcnow()
+            marker = self.conn.execute("""
+                INSERT OR IGNORE INTO scan_schema_migrations(name, applied_at)
+                VALUES ('fingerprint_baseline_v1', ?)
+            """, (now,))
+            if marker.rowcount == 1:
+                baseline = self.conn.execute("""
+                    INSERT INTO fingerprint_runs(target_id, started_at, finished_at, status)
+                    SELECT t.id, ?, ?, 'completed' FROM targets t
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM fingerprint_runs r
+                        WHERE r.target_id=t.id AND r.status='completed'
+                    )
+                """, (now, now))
+                print(f'[db] Fingerprint baseline initialized: {baseline.rowcount} existing target(s)', flush=True)
+
+    def has_completed_fingerprint(self, codename):
+        return self.conn.execute("""
+            SELECT 1 FROM fingerprint_runs r JOIN targets t ON t.id=r.target_id
+            WHERE lower(t.codename)=lower(?) AND r.status='completed' LIMIT 1
+        """, (codename,)).fetchone() is not None
+
+    def start_fingerprint(self, codename):
+        target_id = self.ensure_target(codename)
+        with self.conn:
+            cur = self.conn.execute("""
+                INSERT INTO fingerprint_runs(target_id, started_at, status)
+                VALUES (?, ?, 'running')
+            """, (target_id, utcnow()))
+        return cur.lastrowid
+
+    def finish_fingerprint(self, run_id, success, error=None):
+        with self.conn:
+            self.conn.execute("""
+                UPDATE fingerprint_runs SET finished_at=?, status=?, error=? WHERE id=?
+            """, (utcnow(), 'completed' if success else 'failed', error, run_id))
+
+    def has_completed_nuclei_template(self, codename, template_hash):
+        return self.conn.execute("""
+            SELECT 1 FROM nuclei_template_runs r JOIN targets t ON t.id=r.target_id
+            WHERE lower(t.codename)=lower(?) AND r.template_hash=?
+                AND r.status='completed' LIMIT 1
+        """, (codename, template_hash)).fetchone() is not None
+
+    def start_nuclei_template(self, codename, template_hash, template_path):
+        target_id = self.ensure_target(codename)
+        with self.conn:
+            cur = self.conn.execute("""
+                INSERT INTO nuclei_template_runs
+                    (target_id, template_hash, template_path, started_at, status)
+                VALUES (?, ?, ?, ?, 'running')
+            """, (target_id, template_hash, template_path, utcnow()))
+        return cur.lastrowid
+
+    def finish_nuclei_template(self, run_id, success, error=None):
+        with self.conn:
+            self.conn.execute("""
+                UPDATE nuclei_template_runs SET finished_at=?, status=?, error=? WHERE id=?
+            """, (utcnow(), 'completed' if success else 'failed', error, run_id))
 
     def has_completed_host_discovery(self, codename):
         return self.conn.execute("""
@@ -825,6 +920,8 @@ def run_db_cli(db_path, args):
             print(
                 "Usage:\n"
                 "  python3 main.py db stats\n"
+                "  python3 main.py db fingerprint-runs [codename]\n"
+                "  python3 main.py db nuclei-runs [codename-or-template-path-or-hash]\n"
                 "  python3 main.py db targets [search]\n"
                 "  python3 main.py db technologies\n"
                 "  python3 main.py db http [search]\n"
@@ -837,6 +934,29 @@ def run_db_cli(db_path, args):
             return
 
         command = args[0].lower()
+
+        if command == 'fingerprint-runs':
+            term = f"%{args[1]}%" if len(args) > 1 else '%'
+            rows = db.rows("""
+                SELECT t.codename, r.status, r.started_at, r.finished_at, r.error
+                FROM fingerprint_runs r JOIN targets t ON t.id=r.target_id
+                WHERE t.codename LIKE ? COLLATE NOCASE ORDER BY r.id DESC
+            """, (term,))
+            _print_table(['target','status','started_at','finished_at','error'], rows)
+            return
+
+        if command == 'nuclei-runs':
+            term = f"%{args[1]}%" if len(args) > 1 else '%'
+            rows = db.rows("""
+                SELECT t.codename, r.template_path, r.template_hash, r.status,
+                       r.started_at, r.finished_at, r.error
+                FROM nuclei_template_runs r JOIN targets t ON t.id=r.target_id
+                WHERE t.codename LIKE ? COLLATE NOCASE
+                   OR r.template_path LIKE ? COLLATE NOCASE
+                   OR r.template_hash LIKE ? COLLATE NOCASE ORDER BY r.id DESC
+            """, (term, term, term))
+            _print_table(['target','template_path','sha256','status','started_at','finished_at','error'], rows)
+            return
 
         if command == 'vhosts':
             term = f"%{args[1]}%" if len(args) > 1 else '%'
