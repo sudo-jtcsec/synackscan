@@ -291,6 +291,53 @@ def getBearer():
         print("Invalid or expired bearer token. Try again.")
 
 
+def parseShellArgs(argv):
+    """Parse a local command template without invoking a command shell."""
+    import argparse
+    import shlex
+
+    parser = argparse.ArgumentParser(prog=f"{sys.argv[0]} shell")
+    parser.add_argument('--script', required=True, help='Path to a local script')
+    parser.add_argument('--args', required=True,
+                        help='Command template containing {{SCRIPT}} and {{HOST}}')
+    parser.add_argument('--target', '-t', metavar='CODENAME', help='Only this registered target')
+    parser.add_argument('--category', choices=('all', 'host', 'web'), default='all')
+    parser.add_argument('--tech', metavar='SEARCH',
+                        help='Only current scoped hosts matching a stored technology, detector or tag')
+    parser.add_argument('--scheme', choices=('http', 'https'), default='http',
+                        help='Scheme for bare scoped IPs (default: http)')
+    parser.add_argument('--timeout', type=float, metavar='SECONDS',
+                        help='Optional timeout per script invocation')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='Print commands after scope verification without executing the script')
+    parser.add_argument('--bearer', help='Synack bearer token (existing option)')
+    args = parser.parse_args(argv)
+    if args.tech is not None:
+        args.tech = args.tech.strip()
+        if not args.tech:
+            parser.error('--tech must not be empty')
+    script = Path(args.script).expanduser().resolve()
+    if not script.is_file():
+        parser.error(f'Script not found: {script}')
+    try:
+        args.command = shlex.split(args.args)
+    except ValueError as exc:
+        parser.error(f'Invalid --args quoting: {exc}')
+    for placeholder in ('{{SCRIPT}}', '{{HOST}}'):
+        if not any(placeholder in part for part in args.command):
+            parser.error(f'--args must contain {placeholder}')
+    if args.timeout is not None:
+        import math
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            parser.error('--timeout must be a positive finite number')
+    args.script = str(script)
+    return args
+
+
+# Validate shell arguments (and permit --help) before asking for credentials.
+shell_args = parseShellArgs(sys.argv[2:]) if module == 'shell' else None
+
+
 bearer = getBearer()
 headers = {"Authorization": "Bearer " + (bearer or '')}
 
@@ -1283,6 +1330,194 @@ def doShellCommand(context,command):
                 log("Starting "+target['codename'])
                 for s in scope:
                     os.system(command+" "+s)
+
+
+def shellAssetURL(asset, scheme='http'):
+    """Preserve scoped web URLs; give bare scoped IPs an explicit scheme."""
+    value = str(asset or '').strip()
+    if not value or any(ch.isspace() or ord(ch) < 32 for ch in value):
+        return None
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        try:
+            parsed = urlsplit(value)
+            if (parsed.scheme.lower() not in ('http', 'https') or not parsed.hostname
+                    or parsed.username is not None or parsed.password is not None):
+                return None
+            _ = parsed.port  # Reject malformed ports.
+            return value
+        except ValueError:
+            return None
+    host = f'[{ip}]' if ip.version == 6 else str(ip)
+    return f'{scheme}://{host}'
+
+
+def shellHostKey(asset):
+    """Compare host identity, independent of scheme, path and port."""
+    value = str(asset or '').strip()
+    if not value or any(ch.isspace() or ord(ch) < 32 for ch in value):
+        return None
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        pass
+    try:
+        parsed = urlsplit(value if '://' in value else '//' + value)
+        if (parsed.scheme and parsed.scheme.lower() not in ('http', 'https')) or (
+                parsed.username is not None or parsed.password is not None):
+            return None
+        host = parsed.hostname
+        if not host:
+            return None
+        _ = parsed.port
+        try:
+            return str(ipaddress.ip_address(host))
+        except ValueError:
+            return host.casefold().rstrip('.') or None
+    except ValueError:
+        return None
+
+
+def shellTechnologyMatches(search):
+    """Read technology matches using the same tables as the DB tech command."""
+    rows = db.rows("""
+        SELECT DISTINCT t.codename, a.asset
+        FROM technologies tech
+        JOIN assets a ON a.id = tech.asset_id
+        JOIN targets t ON t.id = a.target_id
+        LEFT JOIN technology_tags tt ON tt.technology_id = tech.id
+        WHERE instr(lower(tech.technology), lower(?)) > 0
+           OR instr(lower(COALESCE(tech.detector, '')), lower(?)) > 0
+           OR instr(lower(COALESCE(tt.tag, '')), lower(?)) > 0
+    """, (search, search, search))
+    matches = defaultdict(set)
+    for row in rows:
+        host = shellHostKey(row['asset'])
+        if host:
+            matches[str(row['codename']).casefold()].add(host)
+    return matches
+
+
+def doScopedShell(context, args):
+    """Run a local script once for each unique, currently scoped HTTP(S) asset."""
+    import shlex
+
+    selected = []
+    for target in context.get('targetlist', []):
+        if not isinstance(target, dict):
+            continue
+        codename = str(target.get('codename') or '')
+        category = ((target.get('category') or {}).get('name') or '').strip().lower()
+        if not codename or isExcludedTarget(codename):
+            continue
+        if category not in ('host', 'web application'):
+            continue
+        if args.target and codename.casefold() != args.target.casefold():
+            continue
+        if args.category == 'host' and category != 'host':
+            continue
+        if args.category == 'web' and category != 'web application':
+            continue
+        selected.append(target)
+    if not selected:
+        print('[shell] No matching registered targets.', flush=True)
+        return 1
+
+    tech_matches = None
+    if args.tech is not None:
+        import sqlite3
+        try:
+            tech_matches = shellTechnologyMatches(args.tech)
+        except sqlite3.Error as exc:
+            print(f'[shell][tech] Database query failed: {exc}; refusing to run.', flush=True)
+            return 1
+        selected = [target for target in selected
+                    if tech_matches.get(target['codename'].casefold())]
+        if not selected:
+            print(f'[shell][tech] No registered targets with technology matches for {args.tech!r}.', flush=True)
+            return 0
+        print(f'[shell][tech] Filter={args.tech!r}; {len(selected)} target(s) with saved matches', flush=True)
+
+    total = len(selected)
+    completed = failed = skipped = planned = 0
+    print(f'[shell] Processing {total} target(s); current scope only', flush=True)
+    for position, target in enumerate(selected, 1):
+        codename = target['codename']
+        started = time.perf_counter()
+        prefix = f'[{position}/{total}][{codename}][shell]'
+        try:
+            if not checkLoginStatus():
+                print(f'{prefix} Authentication expired; stopping.', flush=True)
+                return 1
+            status = connectToTarget(codename)
+            if not 200 <= status < 300:
+                print(f'{prefix} Target connection failed: HTTP {status}', flush=True)
+                failed += 1
+                continue
+            slug = getCurrentTargetSlug()
+            current = getCodenameFromSlug(context, slug) if slug != 1 else None
+            if current != codename:
+                print(f'{prefix} Target switch verification failed.', flush=True)
+                failed += 1
+                continue
+            scope = getScope(context, codename, discover_hosts=False)
+            if not scope:
+                print(f'{prefix} No current scoped assets returned.', flush=True)
+                failed += 1
+                continue
+            hosts = []
+            seen = set()
+            for asset in scope:
+                host = shellAssetURL(asset, args.scheme)
+                if host is None:
+                    skipped += 1
+                    print(f'{prefix} Skipping unsupported asset: {asset!r}', flush=True)
+                elif tech_matches is not None and shellHostKey(host) not in tech_matches.get(codename.casefold(), set()):
+                    skipped += 1
+                elif host not in seen:
+                    seen.add(host)
+                    hosts.append(host)
+            if tech_matches is not None:
+                print(f'{prefix}[tech] Matching current scoped assets: {len(hosts)}', flush=True)
+                if not hosts:
+                    continue
+            if not hosts:
+                failed += 1
+                continue
+            for index, host in enumerate(hosts, 1):
+                # Replace placeholders within each argv element, not shell text.
+                replacements = {'{{SCRIPT}}': args.script, '{{HOST}}': host}
+                command = [re.sub(r'\{\{(?:SCRIPT|HOST)\}\}',
+                                  lambda match: replacements[match.group(0)], part)
+                           for part in args.command]
+                print(f'{prefix}[{index}/{len(hosts)}] {shlex.join(command)}', flush=True)
+                if args.dry_run:
+                    planned += 1
+                    continue
+                try:
+                    result = subprocess.run(command, shell=False, timeout=args.timeout)
+                    if result.returncode == 0:
+                        completed += 1
+                    else:
+                        failed += 1
+                        print(f'{prefix} Exit {result.returncode}: {host}', flush=True)
+                except subprocess.TimeoutExpired:
+                    failed += 1
+                    print(f'{prefix} Timed out: {host}', flush=True)
+                except OSError as exc:
+                    failed += 1
+                    print(f'{prefix} Could not execute script: {exc}', flush=True)
+                    if isinstance(exc, FileNotFoundError):
+                        return 1
+        except (requests.RequestException, OSError, ValueError) as exc:
+            failed += 1
+            print(f'{prefix} {type(exc).__name__}: {exc}', flush=True)
+        finally:
+            print(f'{prefix} Elapsed: {time.perf_counter() - started:.2f} seconds', flush=True)
+    print(f'[shell][summary] completed={completed} failed={failed} '
+          f'skipped={skipped} dry_run={planned}', flush=True)
+    return 1 if failed else 0
 
 
 def _streamNucleiFindings(cmd, scope, codename, vhost=None):
@@ -2499,7 +2734,7 @@ def runBot(context, interval=600, once=False):
 
 
 ########## MAIN MODULES #################
-if module != 'bot':
+if module not in ('bot', 'shell'):
     registerAllTargets()
 folder_path = "/home/AMBERJACK/8pm493i9kc/automation/bulkcommand/data"
 #print(context['targetlist'])
@@ -2508,7 +2743,7 @@ for t in context.get('targetlist', []):
     codenames.append(t['codename'])
 # Excluding a target from scans must never delete its existing on-disk data.
 codenames.extend(excludedTargetCodenames())
-for item in (os.listdir(folder_path) if module != 'bot' and os.path.isdir(folder_path) else []):
+for item in (os.listdir(folder_path) if module not in ('bot', 'shell') and os.path.isdir(folder_path) else []):
     item_path = os.path.join(folder_path, item)
 
     # Check if it's a directory
@@ -2547,6 +2782,18 @@ elif module == "fingerprint":
     if args.batch_size is not None and args.batch_size < 1:
         parser.error("--batch-size must be a positive integer")
     doFingerprint(context, target_filter=args.target, batch_size=args.batch_size, new_only=args.new)
+
+elif module == "shell":
+    try:
+        if not getAllTargets(context):
+            print('[shell] Unable to retrieve registered targets; refusing to run.', flush=True)
+            sys.exit(1)
+        sys.exit(doScopedShell(context, shell_args))
+    except KeyboardInterrupt:
+        print('\n[shell] Interrupted', flush=True)
+        sys.exit(130)
+    finally:
+        db.close()
 
 elif module == "exec":
     if len(sys.argv) < 4:

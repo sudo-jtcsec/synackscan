@@ -2,3 +2,4 @@ synackscan.db
 synackscan.db*
 __pycache__
 __pycache__/*
+*.txt
